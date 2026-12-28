@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Souffly</title>
+<style>
+  :root {
+    color-scheme: dark; accent-color: #ffc247;
+    --bg: #14171a; --panel: #1c2125; --line: #2e353b; --text: #eef1f2; --dim: #98a3ab;
+    --live: #ffc247; --live-ink: #221800; --ok: #67c99a; --bad: #ff8f7d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto auto 1fr auto; background: var(--bg);
+         color: var(--text); font: 16px/1.45 system-ui, "Noto Sans", sans-serif; }
+  button, select, input { font: inherit; color: inherit; }
+  button, select { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 14px; min-height: 40px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--dim); }
+  :focus-visible { outline: 2px solid var(--live); outline-offset: 2px; }
+
+  header { display: flex; align-items: center; gap: 20px; padding: 14px 24px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 20px; margin: 0; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #auto { min-width: 210px; font-weight: 650; }
+  #auto[aria-pressed="true"] { background: var(--live); border-color: var(--live); color: var(--live-ink); }
+
+  #problems { margin: 0; padding: 0; list-style: none; }
+  #problems li { padding: 10px 24px; background: #3a211d; color: #ffd9d2; }
+
+  main { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(280px, 1fr); min-height: 0; }
+  #now { padding: 28px 24px; display: flex; flex-direction: column; gap: 32px; min-width: 0; overflow: auto; }
+  h2 { margin: 0 0 6px; font-size: 14px; font-weight: 500; color: var(--dim); }
+  #current { font-size: clamp(28px, 4vw, 54px); line-height: 1.15; font-weight: 680; text-wrap: balance; }
+  #next { font-size: clamp(20px, 2.4vw, 30px); line-height: 1.25; color: #c5cdd2; text-wrap: balance; }
+  #bar { height: 5px; margin-top: 16px; background: var(--line); border-radius: 3px; overflow: hidden; }
+  #bar i { display: block; height: 100%; width: 0; background: var(--live); transition: width .2s linear; }
+  #heard { color: var(--dim); min-height: 1.5em; }
+
+  #list { overflow: auto; margin: 0; padding: 12px 0 40vh; list-style: none; border-left: 1px solid var(--line); background: var(--panel); }
+  #list li.group { padding: 18px 20px 4px; color: var(--dim); font-size: 14px; }
+  #list button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; background: none; padding: 6px 20px; min-height: 0; }
+  #list button:hover { background: #262d32; }
+  #list .slide button { margin-top: 8px; }
+  #list .blank { color: var(--dim); font-style: italic; }
+  #list .sung button { box-shadow: inset 4px 0 var(--ok); }
+  #list .shown button { background: var(--live); color: var(--live-ink); font-weight: 600; }
+
+  footer { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; padding: 12px 24px; border-top: 1px solid var(--line); font-size: 14px; }
+  footer label { display: flex; align-items: center; gap: 8px; color: var(--dim); }
+  footer select { max-width: 240px; }
+  #channel { width: 64px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px; min-height: 40px; }
+  #meter { width: 110px; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+  #meter i { display: block; height: 100%; width: 0; background: var(--ok); }
+  output { color: var(--text); font-variant-numeric: tabular-nums; min-width: 3.4em; }
+  #speed { color: var(--dim); margin-left: auto; font-variant-numeric: tabular-nums; }
+  @media (max-width: 760px) {
+    body { height: auto; }
+    main { grid-template-columns: minmax(0, 1fr); }
+    #list { border-left: 0; border-top: 1px solid var(--line); max-height: 60vh; padding-bottom: 12px; }
+    header { flex-wrap: wrap; } #auto { width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) { #bar i { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="song">No song on output</h1>
+  <button id="auto" aria-pressed="false" title="Space bar">Turn on autopilot</button>
+</header>
+<ul id="problems" role="status"></ul>
+<main>
+  <section id="now">
+    <div><h2>On screen</h2><div id="current">–</div><div id="bar"><i></i></div></div>
+    <div><h2 id="nextlabel">Probably next</h2><div id="next">–</div></div>
+    <div><h2>Heard</h2><div id="heard"></div></div>
+  </section>
+  <ol id="list" aria-label="Lyrics"></ol>
+</main>
+<footer>
+  <label>Input <select id="device"><option value="">Default</option></select></label>
+  <label>Channel <input id="channel" value="1" title="Several microphones with plus, for example 1+3"></label>
+  <div id="meter" role="img" aria-label="Level"><i></i></div>
+  <label>Lead time <input id="lead" type="range" min="-1" max="1" step="0.1"><output id="leadout"></output></label>
+  <button id="measure" title="Visibly advances one subline and goes back again">Measure sublines</button>
+  <button id="forget" title="Deletes the learned jumps of this song">Forget learned jumps</button>
+  <span id="speed"></span>
+</footer>
+<script>
+const $ = id => document.getElementById(id);
+let steps = [], key = null, shown = -1, auto = false, dragging = false;
+
+async function post(path, data = {}) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+    const j = await r.json();
+    if (j.error) flash = { text: j.error, until: Date.now() + 6000 };
+  } catch { /* the next poll reports the connection error */ }
+  tick();
+}
+let flash = null;
+const label = i => i == null ? "–" : (steps[i]?.text || "(empty)");
+
+function buildList() {
+  const list = $("list"); list.replaceChildren();
+  let group = null, slide = null;
+  steps.forEach((s, i) => {
+    if (s.slide !== slide && s.group && s.group !== group) {
+      const g = document.createElement("li"); g.className = "group"; g.textContent = s.group; list.append(g);
+    }
+    if (s.slide !== slide) group = s.group;
+    const li = document.createElement("li"), b = document.createElement("button");
+    li.dataset.i = i;
+    if (s.slide !== slide) li.classList.add("slide");
+    if (!s.text) li.classList.add("blank");
+    li.hidden = s.hidden;
+    b.textContent = s.text || "(empty)";
+    b.onclick = () => post("/go", { step: i });
+    li.append(b); list.append(li);
+    slide = s.slide;
+  });
+  shown = -1;
+}
+
+function problems(list) {
+  const text = list.join("\n");
+  if ($("problems").dataset.text === text) return;
+  $("problems").dataset.text = text;
+  $("problems").replaceChildren(...list.map(t => Object.assign(document.createElement("li"), { textContent: t })));
+}
+
+let busy = false, channelSet = false;
+async function tick() {
+  if (busy) return;
+  busy = true;
+  try {
+    const s = await (await fetch("/state")).json();
+    const k = s.song?.key ?? null;
+    if (k !== key) { steps = await (await fetch("/steps")).json(); key = k; buildList(); }
+    auto = s.auto;
+    $("auto").setAttribute("aria-pressed", auto);
+    $("auto").textContent = auto ? "Autopilot is on" : "Turn on autopilot";
+    $("song").textContent = s.song?.name ?? "No song on output";
+    $("current").textContent = label(s.current);
+    $("next").textContent = label(s.suggestion ?? s.next);
+    $("nextlabel").textContent = s.suggestion != null && !auto ? "Switch now to" : "Probably next";
+    $("bar").firstChild.style.width = (s.sung === s.current ? s.progress * 100 : 0) + "%";
+    $("heard").textContent = s.heard || "Nothing yet";
+    $("meter").firstChild.style.width = Math.max(0, Math.min(100, (s.level + 60) / 60 * 100)) + "%";
+    $("speed").textContent = s.compute_ms ? `Recognition ${s.compute_ms} ms` + (s.click_ms ? ` · Click ${s.click_ms} ms` : "") : "";
+    if (!channelSet) { $("channel").value = s.channel; channelSet = true; }
+    if (!dragging) { $("lead").value = s.lead; $("leadout").textContent = s.lead.toFixed(1) + " s"; }
+    for (const li of $("list").querySelectorAll("[data-i]")) {
+      li.classList.toggle("shown", +li.dataset.i === s.current);
+      li.classList.toggle("sung", +li.dataset.i === s.sung);
+    }
+    if (s.current !== shown) {
+      shown = s.current;
+      const el = $("list").querySelector(`[data-i="${shown}"]`);
+      if (el) $("list").scrollTo({ top: el.offsetTop - $("list").offsetTop - $("list").clientHeight / 3 });
+    }
+    const p = s.problems;
+    if (flash && flash.until > Date.now()) p.unshift(flash.text);
+    problems(p);
+  } catch { problems(["Souffly is not responding. Is the program still running in the terminal?"]); }
+  busy = false;
+}
+
+$("auto").onclick = () => post("/auto", { on: !auto });
+addEventListener("keydown", e => {
+  if (e.code !== "Space" || /INPUT|SELECT|BUTTON/.test(e.target.tagName)) return;
+  e.preventDefault(); post("/auto", { on: !auto });
+});
+$("measure").onclick = () => post("/measure");
+$("forget").onclick = () => post("/forget");
+$("lead").oninput = e => { dragging = true; $("leadout").textContent = (+e.target.value).toFixed(1) + " s"; };
+$("lead").onchange = async e => { await post("/settings", { lead: +e.target.value }); dragging = false; };
+const setDevice = () => post("/settings", { device: $("device").value === "" ? null : +$("device").value, channel: $("channel").value });
+$("device").onchange = setDevice; $("channel").onchange = setDevice;
+fetch("/devices").then(r => r.json()).then(list => {
+  if (Array.isArray(list)) for (const d of list) $("device").add(new Option(`${d.name} (${d.channels} ch.)`, d.id));
+});
+tick(); setInterval(tick, 120);
+</script>
+</body>
+</html>
