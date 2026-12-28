@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fake_freeshow import FakeFreeShow, make_show  # noqa: E402
+from fake_songbeamer import FakeSongBeamer  # noqa: E402
 
 from souffly.acoustic import FRAME_SAMPLES, Resampler, Vocabulary, VoiceLevel  # noqa: E402
 from souffly.audio import Stream, parse_channels  # noqa: E402
@@ -20,7 +21,10 @@ from souffly.config import Config, History  # noqa: E402
 from souffly.decide import Decider  # noqa: E402
 from souffly.engine import Engine  # noqa: E402
 from souffly.freeshow import FreeShow, FreeShowError  # noqa: E402
+from souffly.presenter import PresenterError  # noqa: E402
+from souffly.sng import Sng, decode  # noqa: E402
 from souffly.song import Position, build_song, song_from_text  # noqa: E402
+from souffly.songbeamer import SongBeamer, pack, unpack  # noqa: E402
 from souffly.tracker import FRAME, Tracker, normalize  # noqa: E402
 from souffly.web import make_server  # noqa: E402
 
@@ -161,6 +165,19 @@ def test_blank_slide_waits_for_pause():
     assert d.decide(est, s.tracker, 0, now + 3) == 1  # pause: blank slide
     assert d.decide(est, s.tracker, 1, now + 4) is None  # do not show the text behind it yet
     assert d.decide(s("five six seven"), s.tracker, 1, now + 5) == 2
+
+
+def test_blank_page_at_the_end_stays():
+    s = Singer([["x"]])
+    s.song = build_song("x", make_show([("A", V1), ("B", CH), ("", [])]), "l", 0)
+    s.vocabulary = Vocabulary(TOKENS, [x.text for x in s.song.steps])
+    s.tracker, s.frames = Tracker(s.song, s.vocabulary.pieces), np.zeros((0, len(s.vocabulary.pieces) + 2))
+    d = Decider(s.song)
+    est = s(" ".join(V1 + CH))
+    now = s.tracker.last_sung
+    assert d.decide(est, s.tracker, 1, now + 3) == 2
+    assert d.decide(est, s.tracker, 2, now + 4) is None  # no flickering
+    assert d.decide(s("the morning comes on quiet feet"), s.tracker, 2, now + 20) == 0  # sung again
 
 
 def test_negative_lead_delays():
@@ -397,6 +414,197 @@ def test_web_blocks_other_sites(tmp_path):
     assert f.slide["index"] == 1 and f.slide["line"] == 1
     srv.shutdown()
     f.close()
+
+
+# --- SongBeamer ---
+
+SNG = "\r\n".join([
+    "#LangCount=1", "#Title=Lanterns", "#VerseOrder=Verse 1,Chorus,Verse 2,Chorus,Copyright", "---",
+    "Verse 1", *V1[:2], "---", *V1[2:], "---", "Chorus", *CH, "---", "Verse 2", *V2])
+SNG_PAGES = [" ".join(V1[:2]), " ".join(V1[2:]), " ".join(CH), " ".join(V2), " ".join(CH)]
+CAPTIONS = ["Verse 1", "", "Chorus", "Verse 2", "Chorus"]
+
+
+def beamer(tmp_path, text=SNG, captions=CAPTIONS, **kw):
+    file = tmp_path / "Lanterns.sng"
+    file.write_bytes(b"\xef\xbb\xbf" + text.encode())
+    f = FakeSongBeamer(file, list(captions), **kw)
+    return f, SongBeamer(port=f.port)
+
+
+def load(sb):
+    out = sb.output()
+    return sb.build(out.show_id, sb.show(out.show_id))
+
+
+def texts(pages):
+    return pages and [p.text for p in pages]
+
+
+def test_osc_messages():
+    for args in ((), (7,), ("a",), ("Grüße.sng", 3), ("four", -1, "")):
+        assert unpack(pack("/a/bc", *args)) == ("/a/bc", list(args))
+        assert len(pack("/a/bc", *args)) % 4 == 0
+    assert unpack(b"/x\0\0,f\0\0" + bytes([0x40, 0x40, 0, 0])) == ("/x", [3.0])
+
+
+def test_sng_pages_and_verse_order():
+    s = Sng(SNG)
+    assert s.title == "Lanterns"
+    assert texts(s.resolve(5)) == SNG_PAGES
+    assert [p.marker for p in s.resolve(5)] == ["Verse 1", "Verse 1", "Chorus", "Verse 2", "Chorus"]
+    assert texts(s.resolve(6)) == SNG_PAGES + [""]  # with the copyright page from the verse order
+
+
+def test_sng_separator_at_the_end():
+    s = Sng(SNG + "\n---\n")
+    assert texts(s.resolve(5)) == SNG_PAGES
+    assert texts(s.resolve(6, captions=CAPTIONS + ["Copyright"])) == SNG_PAGES + [""]
+    assert texts(s.resolve(6, captions=[*CAPTIONS[:4], "", "Chorus"])) == [*SNG_PAGES[:4], "", SNG_PAGES[4]]
+
+
+def test_sng_old_encoding():
+    assert "Schloß" in decode("---\nEin Schloß".encode("cp1252"))
+    assert decode("---\nEin Schloß".encode()) == decode("---\nEin Schloß".encode("utf-8-sig"))
+
+
+def test_sng_languages_and_formatting():
+    s = Sng("#LangCount=2\n---\nChorus 1\n<b>one</b><br>more\neins\n#H a comment\ntwo\nzwei\n--A\nthree\ndrei\n"
+            "---\n$$M=My part\n<valign:c>\n##1 four\n##2 vier\n##1 and five\n##0 heading")
+    assert texts(s.pages(1, True)) == ["one more two", "three", "four and five"]
+    assert texts(s.pages(2, True)) == ["eins zwei", "drei", "vier"]
+    assert texts(s.pages(1, False)) == ["one more two three", "four and five"]
+    assert s.pages(1, True)[2].marker == "My part"
+    assert texts(s.resolve(3)) == texts(s.pages(1, True))
+    assert texts(s.resolve(2, shown="2", language=2)) == texts(s.pages(2, False))  # "--A" only counts for all languages
+
+
+def test_sng_a_lyric_line_is_not_a_marker():
+    s = Sng("---\nRefrain from crying\n---\nPart of me\n---\nRefrain 2a\nla")
+    assert texts(s.pages(1, True)) == ["Refrain from crying", "Part of me", "la"]
+
+
+def test_sng_title_page_or_page_at_the_end():
+    s = Sng(SNG.replace(",Copyright", ""))
+    assert texts(s.resolve(6)) == [""] + SNG_PAGES  # more likely
+    assert texts(s.resolve(6, seen={1: "Verse 1"})) == SNG_PAGES + [""]  # but not if page 1 is already the verse
+
+
+def test_sng_never_guesses():
+    s = Sng(SNG)
+    assert s.resolve(9) is None
+    assert s.resolve(5, seen={1: "Chorus"}) is None
+
+
+def test_sng_follows_order_from_the_schedule():
+    captions = ["Song title", "Chorus", "Verse 1", "", "Chorus", "Chorus"]
+    want = ["", " ".join(CH), " ".join(V1[:2]), " ".join(V1[2:]), " ".join(CH), " ".join(CH)]
+    assert texts(Sng(SNG).resolve(6, captions=captions)) == want
+
+
+def test_songbeamer_reads_and_jumps(tmp_path):
+    f, sb = beamer(tmp_path)
+    song = load(sb)
+    assert song.name == "Lanterns" and [s.text for s in song.steps] == SNG_PAGES
+    for target in (1, 4, 0):
+        sb.goto(song, 0, target)
+        assert song.find(sb.settle(song, target).pos) == target
+        assert f.page == target + 1
+    assert f.log == [("/presentation/page", n) for n in (2, 5, 1)]
+    f.close()
+
+
+def test_songbeamer_survives_lost_packets_and_old_versions(tmp_path):
+    f, sb = beamer(tmp_path, version="6.03", drop=2, unknown=["/presentation/pagecaption"])
+    assert [s.text for s in load(sb).steps] == SNG_PAGES
+    t = time.monotonic()
+    sb.output(), sb.output()
+    assert time.monotonic() - t < 0.7  # does not wait for the unknown address every time
+    f.close()
+
+
+def test_songbeamer_shows_no_song(tmp_path):
+    f, sb = beamer(tmp_path)
+    for change in ({"state": 0}, {"state": 1}, {"path": "C:\\Slides\\sermon.pptx"}, {"path": ""}):
+        old = {k: getattr(f, k) for k in change}
+        f.__dict__.update(change)
+        assert sb.output() is None
+        f.__dict__.update(old)
+    assert sb.output() is not None
+    f.close()
+
+
+def test_songbeamer_errors_are_readable(tmp_path):
+    f, sb = beamer(tmp_path)
+    f.path = "C:\\Songs\\Elsewhere.sng"
+    with pytest.raises(PresenterError, match='"Elsewhere.sng".*songbeamer_folder'):
+        load(sb)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "Elsewhere.sng").write_text(SNG, encoding="utf-8")
+    assert len(load(SongBeamer(port=f.port, folder=str(tmp_path))).steps) == 5
+    f.close()
+    with pytest.raises(PresenterError, match="cannot be reached"):
+        SongBeamer(port=f.port).output()
+
+
+def run_beamer(tmp_path, f, sung):
+    cfg = Config(program="songbeamer", songbeamer_port=f.port)
+    e = Engine(cfg, tmp_path / "c.json", History(tmp_path / "h.json"), ScriptedModel(sung), RampSource())
+    e.set_auto(True)
+    e.start()
+    return e
+
+
+@pytest.mark.parametrize("version", ["6.16a", "6.17a"])
+def test_engine_drives_songbeamer_to_the_end(tmp_path, version):
+    f, _ = beamer(tmp_path, version=version)
+    e = run_beamer(tmp_path, f, V1 + CH + V2 + CH)
+    ok = wait_for(lambda: f.page == 5, 40)
+    assert not e.needs_lines
+    e.stop()
+    f.close()
+    assert ok and [n for _, n in f.log] == [2, 3, 4, 5]
+
+
+def test_songbeamer_corrects_wrong_assumption(tmp_path):
+    """The extra page is at the end, not a title page. That shows as soon as a verse marker does not fit."""
+    f, _ = beamer(tmp_path, SNG.replace(",Copyright", ""), ["Verse 1", "", "Chorus", "Verse 2", "Chorus", ""], version="6.10")
+    f.page = 2
+    e = run_beamer(tmp_path, f, [])
+    assert wait_for(lambda: e.song is not None, 3) and e.song.steps[0].text == ""
+    f.page = 3
+    ok = wait_for(lambda: e.song and e.song.steps[0].text == SNG_PAGES[0], 3)
+    e.stop()
+    f.close()
+    assert ok and e.current == 2 and f.log == []
+
+
+def test_unreadable_song_stops_clicking(tmp_path):
+    f, _ = beamer(tmp_path)
+    e = run_beamer(tmp_path, f, [])
+    assert wait_for(lambda: e.current == 0, 3)
+    f.path = "C:\\Songs\\Elsewhere.sng"
+    ok = wait_for(lambda: e.song is None, 3)
+    e.go(2)
+    e.stop()
+    f.close()
+    assert ok and f.log == [] and "Elsewhere" in e.state()["problems"][0]
+
+
+def test_switch_program(tmp_path):
+    f, _ = beamer(tmp_path)
+    free, fs = fake()
+    e = Engine(Config(lines_per_step=1, songbeamer_port=f.port), tmp_path / "c.json", History(tmp_path / "h.json"),
+               ScriptedModel([]), RampSource(), fs)
+    e.start()
+    assert wait_for(lambda: e.song and e.song.name == "Test song", 3) and e.state()["sublines"]
+    e.set_program("songbeamer")
+    ok = wait_for(lambda: e.song and e.song.name == "Lanterns", 4)
+    state = e.state()
+    e.stop()
+    f.close()
+    free.close()
+    assert ok and state["program"] == "songbeamer" and not state["sublines"] and state["problems"] == []
 
 
 # --- Audio ---

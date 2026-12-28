@@ -1,10 +1,10 @@
-"""Connects audio, recognition, tracker and FreeShow.
+"""Connects audio, recognition, tracker and the presentation program (FreeShow or SongBeamer).
 
 Three threads, so that nothing has to wait for anything else:
 
 * Listening: woken by the audio, computes and decides immediately.
-* Clicking: sends the switch to FreeShow and checks afterwards that it arrived.
-* Watching: asks FreeShow what is visible and notices manual clicks.
+* Clicking: sends the switch to the program and checks afterwards that it arrived.
+* Watching: asks the program what is visible and notices manual clicks.
 """
 from __future__ import annotations
 
@@ -17,10 +17,10 @@ import numpy as np
 
 from .acoustic import FRAME_SAMPLES, RATE, AcousticModel, Resampler, Vocabulary, VoiceLevel
 from .audio import MicSource
-from .config import Config, History
+from .config import PROGRAMS, Config, History
 from .decide import Decider
-from .freeshow import FreeShow, FreeShowError
-from .song import Song, build_song
+from .presenter import PresenterError, connect
+from .song import Song
 from .tracker import FRAME, Tracker
 
 WINDOW = 4 * RATE  # how much audio the model sees at once
@@ -33,10 +33,10 @@ POLL = 0.25
 
 class Engine:
     def __init__(self, cfg: Config, cfg_path: Path, history: History, model: AcousticModel,
-                 source=None, freeshow=None):
+                 source=None, presenter=None):
         self.cfg, self.cfg_path, self.history = cfg, cfg_path, history
         self.model = model
-        self.fs = freeshow or FreeShow(cfg.freeshow_host, cfg.freeshow_port, cfg.freeshow_password)
+        self.presenter = presenter or connect(cfg)
         self.source = source
         self._fixed_source = source is not None
 
@@ -57,10 +57,11 @@ class Engine:
         self.compute_ms = 0.0
         self.click_ms = 0
         self.audio_error = ""
-        self.fs_error = "Connecting to FreeShow ..."
+        self.presenter_error = f"Connecting to {self.presenter.name} ..."
         self.notice = ""
 
         self._raw_show = None
+        self._revision = ""
         self._last_pos = None
         self._hold_until = 0.0
         self._sung: tuple[int, bool] | None = None  # last step sung, and whether it was sung to the end
@@ -206,22 +207,22 @@ class Engine:
             song, current, target = want
             try:
                 self._click(song, current, target)
-                self.fs_error = ""
-            except FreeShowError as e:
-                self.fs_error = str(e)
+                self.presenter_error = ""
+            except PresenterError as e:
+                self.presenter_error = str(e)
             with self.lock:
                 self._click_count += 1
                 self._click_running = self._want is not None
 
     def _click(self, song: Song, current: int, target: int) -> None:
         began = time.perf_counter()
-        self.fs.goto(song, current, target)
+        self.presenter.goto(song, current, target)
         self.click_ms = int((time.perf_counter() - began) * 1000)
-        out = self.fs.settle(song, target, stop=self._clicking.is_set)
+        out = self.presenter.settle(song, target, stop=self._clicking.is_set)
         if out and out.show_id == song.id and song.find(out.pos) == current != target:
             # Nothing happened: repeat once
-            self.fs.goto(song, current, target)
-            self.fs.settle(song, target, stop=self._clicking.is_set)
+            self.presenter.goto(song, current, target)
+            self.presenter.settle(song, target, stop=self._clicking.is_set)
 
     # --- Watching ---
 
@@ -230,27 +231,33 @@ class Engine:
         while not self._stop.is_set():
             try:
                 self._sync()
-                self.fs_error = ""
-                if time.monotonic() >= next_reload:
+                self.presenter_error = ""
+                if self.current is not None and time.monotonic() >= next_reload:
                     next_reload = time.monotonic() + 10
                     self._reload_if_edited()
                 self._stop.wait(POLL)
-            except FreeShowError as e:
-                self.fs_error = str(e)
+            except PresenterError as e:
+                self.presenter_error = str(e)
                 self._stop.wait(2)
 
     def _sync(self) -> None:
-        """Adopts what FreeShow is showing."""
+        """Adopts what the program is showing."""
         with self.lock:
             if self._click_running:
                 return
-            count = self._click_count
-        out = self.fs.output()
+            count, presenter = self._click_count, self.presenter
+        out = presenter.output()
+        if presenter is not self.presenter:
+            return
         if out and (self.song is None or out.show_id != self.song.id
                     or (out.layout and out.layout != self.song.layout)):
             self._load(out.show_id, out.layout)
+            self._revision = out.revision
+        elif out and out.revision != self._revision:
+            self._reload_if_edited()
+            self._revision = out.revision
         with self.lock:
-            if count != self._click_count:
+            if count != self._click_count or presenter is not self.presenter:
                 return  # a click came in between, the answer is outdated
             if out is None:
                 self.current = self.suggestion = None
@@ -276,15 +283,24 @@ class Engine:
         self._sung = None
 
     def _load(self, show_id: str, layout: str | None) -> None:
-        raw = self.fs.show(show_id)
+        try:
+            raw = self.presenter.show(show_id)
+            with self.lock:
+                self._raw_show = raw
+                self._last_pos = None
+                self.heard = ""
+                self._rebuild(show_id, layout)
+        except PresenterError:
+            self._unload()  # never click in a new song with the text of the old one
+            raise
+
+    def _unload(self) -> None:
         with self.lock:
-            self._raw_show = raw
-            self._last_pos = None
-            self.heard = ""
-            self._rebuild(show_id, layout)
+            self.song = self.tracker = self.decider = self.vocabulary = self._raw_show = self._last_pos = None
+            self.current = self.estimate = self.suggestion = self._sung = self._want = None
 
     def _rebuild(self, show_id: str, layout: str | None) -> None:
-        self.song = song = build_song(show_id, self._raw_show, layout, self.cfg.lines_per_step or 0)
+        self.song = song = self.presenter.build(show_id, self._raw_show, layout, self.cfg.lines_per_step or 0)
         self.vocabulary = Vocabulary(self.model.tokens, [s.text for s in song.steps if s.text])
         self.tracker = Tracker(song, self.vocabulary.pieces, self.history.transitions(song))
         self.decider = Decider(song)
@@ -296,12 +312,15 @@ class Engine:
         song = self.song
         if song is None:
             return
-        raw = self.fs.show(song.id)
-        old = self._raw_show or {}
-        if any(raw.get(k) != old.get(k) for k in ("slides", "layouts")):
-            with self.lock:
-                self._raw_show = raw
-                self._rebuild(song.id, song.layout)
+        raw = self.presenter.show(song.id)
+        if self.presenter.changed(self._raw_show or {}, raw):
+            try:
+                with self.lock:
+                    self._raw_show = raw
+                    self._rebuild(song.id, song.layout)
+            except PresenterError:
+                self._unload()
+                raise
 
     # --- Sublines ---
 
@@ -355,6 +374,19 @@ class Engine:
         self.auto = bool(on)
         self.notice = ""
 
+    def set_program(self, program: str) -> None:
+        if program not in PROGRAMS:
+            raise ValueError("unknown program")
+        with self.lock:
+            if program == self.cfg.program:
+                return
+            self.cfg.program = program
+            self.presenter = connect(self.cfg)
+            self.presenter_error = f"Connecting to {self.presenter.name} ..."
+            self._click_count += 1
+            self._revision = ""
+            self._unload()
+
     def go(self, step: int) -> None:
         """Click on a line in the interface."""
         with self.lock:
@@ -366,10 +398,10 @@ class Engine:
 
     def measure(self) -> int:
         if self.song is None:
-            raise FreeShowError("Please output a song in FreeShow first.")
+            raise PresenterError(f"Please output a song in {self.presenter.name} first.")
         auto, self.auto = self.auto, False
         try:
-            n = self.fs.measure_lines(self.song)
+            n = self.presenter.measure_lines(self.song)
         finally:
             self.auto = auto
         with self.lock:
@@ -381,9 +413,10 @@ class Engine:
         with self.lock:
             song, est, t = self.song, self.estimate, self.tracker
             nxt = None
+            sublines = self.presenter.has_sublines
             if t and self.current is not None:
                 nxt, _ = t.successor(self.current)
-            problems = [p for p in (self.fs_error, self.audio_error, self.notice) if p]
+            problems = [p for p in (self.presenter_error, self.audio_error, self.notice) if p]
             if song and self.needs_lines:
                 problems.append("Lines per subline are still unknown. Measure them once, or click on in FreeShow yourself.")
             elif song and t is None:
@@ -393,6 +426,8 @@ class Engine:
                 sung = self.current if self.current in t.copies(est.sung_step) else est.sung_step
             return {
                 "auto": self.auto,
+                "program": self.cfg.program,
+                "sublines": sublines,
                 "song": None if song is None else {"key": f"{song.id}/{song.layout}/{id(song)}", "name": song.name},
                 "current": self.current,
                 "next": nxt,

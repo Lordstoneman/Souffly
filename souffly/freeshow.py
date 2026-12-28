@@ -8,23 +8,18 @@ import json
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from .presenter import Output, PresenterError
+from .song import Position, Song, build_song, item_lines, layout_slides
 
-from .song import Position, Song, item_lines, layout_slides
 
-
-class FreeShowError(RuntimeError):
+class FreeShowError(PresenterError):
     pass
 
 
-@dataclass(frozen=True)
-class Output:
-    show_id: str
-    layout: str | None
-    pos: Position
-
-
 class FreeShow:
+    name = "FreeShow"
+    has_sublines = True
+
     def __init__(self, host: str = "127.0.0.1", port: int = 5506, password: str = "", timeout: float = 3.0):
         self.url = f"http://{host}:{port}/"
         self.password = password
@@ -77,6 +72,13 @@ class FreeShow:
         if not data:
             raise FreeShowError("FreeShow did not return this show.")
         return data
+
+    @staticmethod
+    def changed(old: dict, new: dict) -> bool:
+        return any(new.get(k) != old.get(k) for k in ("slides", "layouts"))
+
+    def build(self, show_id: str, raw: dict, layout: str | None, lines_per_step: int) -> Song:
+        return build_song(show_id, raw, layout, lines_per_step)
 
     # --- Controlling ---
 

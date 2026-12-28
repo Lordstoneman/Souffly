@@ -1,7 +1,7 @@
-"""Turns a FreeShow show into a flat list of click steps.
+"""The song as a flat list of click steps, and how a FreeShow show is turned into one.
 
 A "step" is exactly what is visible after one click on "next": a slide, or one subline of it.
-The order mirrors FreeShow's own logic
+For FreeShow, the order mirrors its own logic
 (src/frontend/components/helpers/OutputHelper.ts, getNextSlide).
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class Position:
-    """Output position as reported by get_output in FreeShow."""
+    """Output position as reported by get_output in FreeShow. SongBeamer only uses index (the page)."""
 
     index: int
     line: int = 0

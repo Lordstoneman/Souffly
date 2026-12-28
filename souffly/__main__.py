@@ -10,8 +10,7 @@ from .acoustic import NAME, AcousticModel, download_model, model_ready
 from .audio import FileSource, input_devices
 from .config import ROOT, Config, History
 from .engine import Engine
-from .freeshow import FreeShow, FreeShowError
-from .song import build_song
+from .presenter import PresenterError, connect
 from .web import make_server
 
 MODEL_DIR = ROOT / "models" / NAME
@@ -20,9 +19,9 @@ MODEL_DIR = ROOT / "models" / NAME
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")  # some Windows consoles cannot print every character
-    ap = argparse.ArgumentParser(prog="souffly", description="Follows live singing and advances FreeShow.")
+    ap = argparse.ArgumentParser(prog="souffly", description="Follows live singing and advances FreeShow or SongBeamer.")
     ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "devices", "download"],
-                    help="run: start (default), check: test FreeShow, devices: list audio inputs, download: get the model")
+                    help="run: start (default), check: test the connection, devices: list audio inputs, download: get the model")
     ap.add_argument("--file", help="play an audio file in real time instead of using a microphone")
     ap.add_argument("--no-browser", action="store_true", help="do not open the interface automatically")
     args = ap.parse_args()
@@ -64,18 +63,20 @@ def main() -> int:
 
 
 def check(cfg: Config) -> int:
-    """Shows what Souffly sees in FreeShow. Does not change anything."""
-    fs = FreeShow(cfg.freeshow_host, cfg.freeshow_port, cfg.freeshow_password)
+    """Shows what Souffly sees in FreeShow or SongBeamer. Does not change anything."""
+    presenter = connect(cfg)
     try:
-        out = fs.output()
+        out = presenter.output()
         if out is None:
-            print("Connected, but no song is being output right now.")
+            print(f"Connected to {presenter.name}, but no song is being output right now.")
             return 0
-        song = build_song(out.show_id, fs.show(out.show_id), out.layout, cfg.lines_per_step or 0)
-    except FreeShowError as e:
+        song = presenter.build(out.show_id, presenter.show(out.show_id), out.layout, cfg.lines_per_step or 0)
+    except PresenterError as e:
         print(e)
         return 1
-    print(f"Connected. Song: {song.name}\nLines per subline: {cfg.lines_per_step if cfg.lines_per_step is not None else 'not measured yet'}")
+    print(f"Connected to {presenter.name}. Song: {song.name}")
+    if presenter.has_sublines:
+        print(f"Lines per subline: {cfg.lines_per_step if cfg.lines_per_step is not None else 'not measured yet'}")
     cur = song.find(out.pos)
     for i, s in enumerate(song.steps):
         print(f"{'>' if i == cur else ' '} slide {s.pos.index + 1:2} line {s.pos.line + 1:2}  {s.text or '(empty)'}")

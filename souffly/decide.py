@@ -55,4 +55,6 @@ class Decider:
             return None, False
         if pause_planned and est.step in natural:
             return None, False
+        if steps[current].blank and tracker.finished(est.step) >= 0.5:
+            return None, False  # the text before this empty slide is over, nothing new has begun
         return (tracker.nearest(est.step, current) if est.confidence >= self.jump_threshold else None), False

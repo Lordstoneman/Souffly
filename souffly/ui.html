@@ -77,6 +77,7 @@
   <ol id="list" aria-label="Lyrics"></ol>
 </main>
 <footer>
+  <label>Program <select id="program"><option value="freeshow">FreeShow</option><option value="songbeamer">SongBeamer</option></select></label>
   <label>Input <select id="device"><option value="">Default</option></select></label>
   <label>Channel <input id="channel" value="1" title="Several microphones with plus, for example 1+3"></label>
   <div id="meter" role="img" aria-label="Level"><i></i></div>
@@ -139,6 +140,8 @@ async function tick() {
     auto = s.auto;
     $("auto").setAttribute("aria-pressed", auto);
     $("auto").textContent = auto ? "Autopilot is on" : "Turn on autopilot";
+    $("program").value = s.program;
+    $("measure").hidden = !s.sublines;
     $("song").textContent = s.song?.name ?? "No song on output";
     $("current").textContent = label(s.current);
     $("next").textContent = label(s.suggestion ?? s.next);
@@ -174,6 +177,7 @@ $("measure").onclick = () => post("/measure");
 $("forget").onclick = () => post("/forget");
 $("lead").oninput = e => { dragging = true; $("leadout").textContent = (+e.target.value).toFixed(1) + " s"; };
 $("lead").onchange = async e => { await post("/settings", { lead: +e.target.value }); dragging = false; };
+$("program").onchange = e => post("/settings", { program: e.target.value });
 const setDevice = () => post("/settings", { device: $("device").value === "" ? null : +$("device").value, channel: $("channel").value });
 $("device").onchange = setDevice; $("channel").onchange = setDevice;
 fetch("/devices").then(r => r.json()).then(list => {
